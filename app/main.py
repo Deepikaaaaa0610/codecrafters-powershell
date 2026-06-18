@@ -1,63 +1,57 @@
 def parse_command(line):
     args = []
-    current = []
+    current = ""
     i = 0
-    state = "normal"
+    n = len(line)
 
-    while i < len(line):
-        ch = line[i]
+    while i < n:
+        # Skip whitespace between arguments
+        if line[i].isspace():
+            if current != "":
+                args.append(current)
+                current = ""
 
-        if state == "normal":
-            if ch in " \t":
-                if current:
-                    args.append("".join(current))
-                    current = []
+            while i < n and line[i].isspace():
+                i += 1
+            continue
 
-                while i + 1 < len(line) and line[i + 1] in " \t":
+        # Build one argument
+        while i < n and not line[i].isspace():
+            if line[i] == "'":
+                i += 1
+                while i < n and line[i] != "'":
+                    current += line[i]
+                    i += 1
+                i += 1  # skip closing quote
+
+            elif line[i] == '"':
+                i += 1
+                while i < n and line[i] != '"':
+                    if (
+                        line[i] == "\\"
+                        and i + 1 < n
+                        and line[i + 1] in ['\\', '"', '$', '`']
+                    ):
+                        current += line[i + 1]
+                        i += 2
+                    else:
+                        current += line[i]
+                        i += 1
+
+                i += 1  # skip closing quote
+
+            elif line[i] == "\\":
+                i += 1
+                if i < n:
+                    current += line[i]
                     i += 1
 
-            elif ch == "'":
-                state = "single"
-
-            elif ch == '"':
-                state = "double"
-
-            elif ch == "\\":
+            else:
+                current += line[i]
                 i += 1
-                if i < len(line):
-                    current.append(line[i])
 
-            else:
-                current.append(ch)
-
-        elif state == "single":
-            if ch == "'":
-                state = "normal"
-            else:
-                current.append(ch)
-
-        elif state == "double":
-            if ch == '"':
-                state = "normal"
-
-            elif ch == "\\":
-                if i + 1 < len(line):
-                    nxt = line[i + 1]
-
-                    if nxt in ['"', '\\', '$', '`']:
-                        current.append(nxt)
-                        i += 1
-                    else:
-                        current.append("\\")
-                else:
-                    current.append("\\")
-
-            else:
-                current.append(ch)
-
-        i += 1
-
-    if current:
-        args.append("".join(current))
+        if current != "":
+            args.append(current)
+            current = ""
 
     return args
