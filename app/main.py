@@ -6,7 +6,9 @@ BUILTINS = {"echo", "exit", "type"}
 
 
 def find_executable(command):
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    path_env = os.environ.get("PATH", "")
+
+    for directory in path_env.split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
@@ -59,6 +61,12 @@ while True:
         executable = find_executable(command)
 
         if executable:
-            subprocess.run([executable] + parts[1:])
+            try:
+                subprocess.run(
+                    [command] + parts[1:],
+                    executable=executable
+                )
+            except Exception:
+                print(f"{command}: command not found")
         else:
             print(f"{command}: command not found")
