@@ -1,89 +1,63 @@
-import os
-import sys
-import shlex
-import subprocess
+def parse_command(line):
+    args = []
+    current = []
+    i = 0
+    state = "normal"
 
-BUILTINS = {"echo", "exit", "type", "pwd", "cd"}
+    while i < len(line):
+        ch = line[i]
 
+        if state == "normal":
+            if ch in " \t":
+                if current:
+                    args.append("".join(current))
+                    current = []
 
-def find_executable(command):
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        full_path = os.path.join(directory, command)
+                while i + 1 < len(line) and line[i + 1] in " \t":
+                    i += 1
 
-        if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
-            return full_path
+            elif ch == "'":
+                state = "single"
 
-    return None
+            elif ch == '"':
+                state = "double"
 
+            elif ch == "\\":
+                i += 1
+                if i < len(line):
+                    current.append(line[i])
 
-while True:
-    sys.stdout.write("$ ")
-    sys.stdout.flush()
-
-    try:
-        line = input()
-    except EOFError:
-        break
-
-    try:
-        parts = shlex.split(line)
-    except ValueError:
-        continue
-
-    if not parts:
-        continue
-
-    command = parts[0]
-
-    if command == "exit":
-        break
-
-    elif command == "echo":
-        print(" ".join(parts[1:]))
-
-    elif command == "pwd":
-        print(os.getcwd())
-
-    elif command == "cd":
-        if len(parts) < 2:
-            continue
-
-        directory = parts[1]
-
-        if directory == "~":
-            directory = os.environ.get("HOME", "")
-
-        try:
-            os.chdir(directory)
-        except OSError:
-            print(f"cd: {parts[1]}: No such file or directory")
-
-    elif command == "type":
-        if len(parts) < 2:
-            continue
-
-        target = parts[1]
-
-        if target in BUILTINS:
-            print(f"{target} is a shell builtin")
-        else:
-            executable = find_executable(target)
-
-            if executable:
-                print(f"{target} is {executable}")
             else:
-                print(f"{target}: not found")
+                current.append(ch)
 
-    else:
-        executable = find_executable(command)
+        elif state == "single":
+            if ch == "'":
+                state = "normal"
+            else:
+                current.append(ch)
 
-        if executable:
-            try:
-                subprocess.run(
-                    [command] + parts[1:],
-                    executable=executable
-                )
-            except Exception:
-                print(f"{command}: command not found")
-        else:
-            print(f"{command}: command not found")
+        elif state == "double":
+            if ch == '"':
+                state = "normal"
+
+            elif ch == "\\":
+                if i + 1 < len(line):
+                    nxt = line[i + 1]
+
+                    if nxt in ['"', '\\', '$', '`']:
+                        current.append(nxt)
+                        i += 1
+                    else:
+                        current.append("\\")
+                else:
+                    current.append("\\")
+
+            else:
+                current.append(ch)
+
+        i += 1
+
+    if current:
+        args.append("".join(current))
+
+    return args
