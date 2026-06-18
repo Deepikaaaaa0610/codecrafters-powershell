@@ -2,13 +2,11 @@ import os
 import sys
 import subprocess
 
-BUILTINS = {"echo", "exit", "type"}
+BUILTINS = {"echo", "exit", "type", "pwd"}
 
 
 def find_executable(command):
-    path_env = os.environ.get("PATH", "")
-
-    for directory in path_env.split(os.pathsep):
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
@@ -33,12 +31,14 @@ while True:
 
     command = parts[0]
 
-    # Builtins
     if command == "exit":
         break
 
     elif command == "echo":
         print(" ".join(parts[1:]))
+
+    elif command == "pwd":
+        print(os.getcwd())
 
     elif command == "type":
         if len(parts) < 2:
@@ -56,17 +56,13 @@ while True:
             else:
                 print(f"{target}: not found")
 
-    # External commands
     else:
         executable = find_executable(command)
 
         if executable:
-            try:
-                subprocess.run(
-                    [command] + parts[1:],
-                    executable=executable
-                )
-            except Exception:
-                print(f"{command}: command not found")
+            subprocess.run(
+                [command] + parts[1:],
+                executable=executable
+            )
         else:
             print(f"{command}: command not found")
