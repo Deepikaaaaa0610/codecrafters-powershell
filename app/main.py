@@ -1,21 +1,38 @@
-builtins = {"echo", "exit", "type"}
+import sys
 
-...
+BUILTINS = {"echo", "exit", "type"}
 
-if command == "exit":
-    if args and args[0] == "0":
-        sys.exit(0)
+while True:
+    sys.stdout.write("$ ")
+    sys.stdout.flush()
 
-elif command == "echo":
-    print(" ".join(args))
+    try:
+        command = input()
+    except EOFError:
+        break
 
-elif command == "type":
-    target = args[0]
+    parts = command.split()
 
-    if target in builtins:
-        print(f"{target} is a shell builtin")
+    if not parts:
+        continue
+
+    cmd = parts[0]
+
+    if cmd == "exit":
+        if len(parts) > 1 and parts[1] == "0":
+            break
+
+    elif cmd == "echo":
+        print(" ".join(parts[1:]))
+
+    elif cmd == "type":
+        if len(parts) > 1:
+            target = parts[1]
+
+            if target in BUILTINS:
+                print(f"{target} is a shell builtin")
+            else:
+                print(f"{target}: not found")
+
     else:
-        print(f"{target}: not found")
-
-else:
-    print(f"{command}: command not found")
+        print(f"{cmd}: command not found")
