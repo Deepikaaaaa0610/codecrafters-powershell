@@ -19,8 +19,7 @@ while True:
     cmd = parts[0]
 
     if cmd == "exit":
-        if len(parts) > 1 and parts[1] == "0":
-            break
+        break
 
     elif cmd == "echo":
         print(" ".join(parts[1:]))
