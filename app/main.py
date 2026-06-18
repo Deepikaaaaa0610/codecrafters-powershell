@@ -3,14 +3,18 @@ import sys
 
 BUILTINS = {"echo", "exit", "type"}
 
+
 def find_executable(command):
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    path_env = os.environ.get("PATH", "")
+
+    for directory in path_env.split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
             return full_path
 
     return None
+
 
 while True:
     sys.stdout.write("$ ")
@@ -21,20 +25,24 @@ while True:
     except EOFError:
         break
 
-    parts = line.split()
+    parts = line.strip().split()
 
     if not parts:
         continue
 
-    cmd = parts[0]
+    command = parts[0]
 
-    if cmd == "exit":
-        break
+    if command == "exit":
+        if len(parts) > 1 and parts[1] == "0":
+            break
 
-    elif cmd == "echo":
+    elif command == "echo":
         print(" ".join(parts[1:]))
 
-    elif cmd == "type":
+    elif command == "type":
+        if len(parts) < 2:
+            continue
+
         target = parts[1]
 
         if target in BUILTINS:
@@ -46,3 +54,6 @@ while True:
                 print(f"{target} is {executable}")
             else:
                 print(f"{target}: not found")
+
+    else:
+        print(f"{command}: command not found")
