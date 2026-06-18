@@ -1,22 +1,88 @@
-if command == "exit":
-    break
+import os
+import sys
+import subprocess
 
-elif command == "echo":
-    print(" ".join(parts[1:]))
+BUILTINS = {"echo", "exit", "type", "pwd", "cd"}
 
-elif command == "pwd":
-    print(os.getcwd())
 
-elif command == "cd":
-    if len(parts) < 2:
-        continue
+def find_executable(command):
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        full_path = os.path.join(directory, command)
 
-    directory = parts[1]
+        if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
+            return full_path
+
+    return None
+
+
+while True:
+    sys.stdout.write("$ ")
+    sys.stdout.flush()
 
     try:
-        os.chdir(directory)
-    except FileNotFoundError:
-        print(f"cd: {directory}: No such file or directory")
+        line = input()
+    except EOFError:
+        break
 
-elif command == "type":
-    ...
+    parts = line.strip().split()
+
+    if not parts:
+        continue
+
+    command = parts[0]
+
+    # exit
+    if command == "exit":
+        break
+
+    # echo
+    elif command == "echo":
+        print(" ".join(parts[1:]))
+
+    # pwd
+    elif command == "pwd":
+        print(os.getcwd())
+
+    # cd
+    elif command == "cd":
+        if len(parts) < 2:
+            continue
+
+        directory = parts[1]
+
+        try:
+            os.chdir(directory)
+        except FileNotFoundError:
+            print(f"cd: {directory}: No such file or directory")
+
+    # type
+    elif command == "type":
+        if len(parts) < 2:
+            continue
+
+        target = parts[1]
+
+        if target in BUILTINS:
+            print(f"{target} is a shell builtin")
+        else:
+            executable = find_executable(target)
+
+            if executable:
+                print(f"{target} is {executable}")
+            else:
+                print(f"{target}: not found")
+
+    # external commands
+    else:
+        executable = find_executable(command)
+
+        if executable:
+            try:
+                subprocess.run(
+                    [command] + parts[1:],
+                    executable=executable
+                )
+            except Exception:
+                print(f"{command}: command not found")
+        else:
+            print(f"{command}: command not found")
