@@ -3,18 +3,14 @@ import sys
 
 BUILTINS = {"echo", "exit", "type"}
 
-
 def find_executable(command):
-    path_env = os.environ.get("PATH", "")
-
-    for directory in path_env.split(os.pathsep):
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
             return full_path
 
     return None
-
 
 while True:
     sys.stdout.write("$ ")
@@ -33,8 +29,7 @@ while True:
     command = parts[0]
 
     if command == "exit":
-        if len(parts) > 1 and parts[1] == "0":
-            break
+        break
 
     elif command == "echo":
         print(" ".join(parts[1:]))
