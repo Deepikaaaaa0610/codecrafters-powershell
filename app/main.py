@@ -6,7 +6,9 @@ BUILTINS = {"echo", "exit", "type", "pwd", "cd"}
 
 
 def find_executable(command):
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    path_env = os.environ.get("PATH", "")
+
+    for directory in path_env.split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
@@ -52,7 +54,7 @@ while True:
 
         try:
             os.chdir(directory)
-        except FileNotFoundError:
+        except OSError:
             print(f"cd: {directory}: No such file or directory")
 
     # type
