@@ -35,19 +35,15 @@ while True:
 
     command = parts[0]
 
-    # exit
     if command == "exit":
         break
 
-    # echo
     elif command == "echo":
         print(" ".join(parts[1:]))
 
-    # pwd
     elif command == "pwd":
         print(os.getcwd())
 
-    # cd
     elif command == "cd":
         if len(parts) < 2:
             continue
@@ -62,7 +58,6 @@ while True:
         except OSError:
             print(f"cd: {parts[1]}: No such file or directory")
 
-    # type
     elif command == "type":
         if len(parts) < 2:
             continue
@@ -79,7 +74,6 @@ while True:
             else:
                 print(f"{target}: not found")
 
-    # external commands
     else:
         executable = find_executable(command)
 
