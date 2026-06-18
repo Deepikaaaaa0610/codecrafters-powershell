@@ -1,14 +1,13 @@
 import os
 import sys
+import shlex
 import subprocess
 
 BUILTINS = {"echo", "exit", "type", "pwd", "cd"}
 
 
 def find_executable(command):
-    path_env = os.environ.get("PATH", "")
-
-    for directory in path_env.split(os.pathsep):
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
         full_path = os.path.join(directory, command)
 
         if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
@@ -26,7 +25,10 @@ while True:
     except EOFError:
         break
 
-    parts = line.strip().split()
+    try:
+        parts = shlex.split(line)
+    except ValueError:
+        continue
 
     if not parts:
         continue
@@ -52,10 +54,13 @@ while True:
 
         directory = parts[1]
 
+        if directory == "~":
+            directory = os.environ.get("HOME", "")
+
         try:
             os.chdir(directory)
         except OSError:
-            print(f"cd: {directory}: No such file or directory")
+            print(f"cd: {parts[1]}: No such file or directory")
 
     # type
     elif command == "type":
