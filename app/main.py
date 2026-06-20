@@ -13,8 +13,6 @@ def parse_redirection(tokens):
     """
     Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>, 2>>).
     Returns (command_tokens, stdout_file, stdout_append, stderr_file, stderr_append).
-    *_append is True if the operator was the doubled form (>>, 1>>, 2>>),
-    False if it was the single form (>, 1>, 2>).
     """
     command_tokens = []
     stdout_file = None
@@ -66,11 +64,6 @@ def parse_redirection(tokens):
 
 
 def parse_background(tokens):
-    """
-    Checks if the last token is '&'. If so, strips it and returns
-    (remaining_tokens, is_background=True). Otherwise returns
-    (tokens, is_background=False).
-    """
     if tokens and tokens[-1] == "&":
         return tokens[:-1], True
     return tokens, False
@@ -105,42 +98,38 @@ BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 def format_jobs_output():
     """
-    Builds the text output for the `jobs` builtin, listing all background
-    jobs (both Running and Done), in the format:
+    Builds the text output for the `jobs` builtin and reaps Done jobs.
 
-        [1]   Running                 sleep 10 &
-        [2]-  Running                 sleep 20 &
-        [3]+  Done                    sleep 1
-
-    Rules:
-    - Jobs are displayed in order by job number (ascending).
-    - The most recently STARTED job (by job_num) gets '+' among jobs still
-      considered for marker purposes; second most recent gets '-'; rest get
-      a space. (Marker logic is based on all known jobs being listed here,
-      consistent with prior stage.)
-    - 'Running' jobs show a trailing ' &' on the command; 'Done' jobs do not.
-    - After this call, any 'Done' jobs are removed from background_jobs so
-      they won't appear in subsequent `jobs` calls (one-time display, i.e.
-      reaping).
+    Steps:
+    1. Determine status (Running/Done) for every currently tracked job
+       by polling its process, WITHOUT removing anything yet.
+    2. Compute markers (+/-/space) based on job_num across ALL currently
+       tracked jobs (Running and Done alike) -- this matches the spec's
+       examples, where a job that just became Done can still get '+'
+       if it has the highest job_num among tracked jobs at this moment.
+    3. Build display lines in ascending job_num order.
+    4. Remove (reap) any Done jobs from background_jobs so they won't
+       appear in the next call.
     """
     global background_jobs
 
-    # First, determine status for every tracked job without removing yet,
-    # so marker assignment (+/-) considers all currently tracked jobs.
-    job_statuses = []  # list of (job, status) where status is "Running" or "Done"
+    if not background_jobs:
+        return ""
+
+    # Step 1: snapshot status for every tracked job.
+    job_statuses = []  # list of (job_dict, status_str)
     for job in background_jobs:
         if job["process"].poll() is None:
             job_statuses.append((job, "Running"))
         else:
             job_statuses.append((job, "Done"))
 
-    # Determine current (+) and previous (-) markers based on job_num recency
-    # across ALL tracked jobs (matching prior stage's marker semantics).
-    by_recency = sorted(background_jobs, key=lambda j: j["job_num"], reverse=True)
-    current_job_num = by_recency[0]["job_num"] if len(by_recency) >= 1 else None
-    previous_job_num = by_recency[1]["job_num"] if len(by_recency) >= 2 else None
+    # Step 2: markers based on job_num recency across all tracked jobs right now.
+    sorted_by_recency = sorted(background_jobs, key=lambda j: j["job_num"], reverse=True)
+    current_job_num = sorted_by_recency[0]["job_num"] if len(sorted_by_recency) >= 1 else None
+    previous_job_num = sorted_by_recency[1]["job_num"] if len(sorted_by_recency) >= 2 else None
 
-    # Display in ascending order by job number.
+    # Step 3: display in ascending job_num order.
     by_job_num = sorted(job_statuses, key=lambda pair: pair[0]["job_num"])
 
     lines = []
@@ -162,7 +151,7 @@ def format_jobs_output():
 
         lines.append(f"[{job['job_num']}]{marker}  {status_field}{command_display}")
 
-    # Reap: remove Done jobs from background_jobs after building this output.
+    # Step 4: reap Done jobs.
     if done_job_nums:
         background_jobs = [j for j in background_jobs if j["job_num"] not in done_job_nums]
 
@@ -187,7 +176,6 @@ def run_command(line):
     cmd_name = command_tokens[0]
     args = command_tokens[1:]
 
-    # --- Handle builtins (builtins run in foreground regardless of & for now) ---
     if cmd_name == "exit":
         sys.exit(int(args[0]) if args else 0)
 
@@ -234,7 +222,6 @@ def run_command(line):
         write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
-    # --- Handle external commands ---
     full_path = find_in_path(cmd_name)
     if full_path is None:
         err_text = f"{cmd_name}: command not found\n"
@@ -247,7 +234,6 @@ def run_command(line):
             sys.stderr.write(err_text)
         return
 
-    # Prepare stdout target
     if stdout_file:
         ensure_parent_dir(stdout_file)
         mode = "a" if stdout_append else "w"
@@ -255,7 +241,6 @@ def run_command(line):
     else:
         stdout_target = sys.stdout
 
-    # Prepare stderr target
     if stderr_file:
         ensure_parent_dir(stderr_file)
         mode = "a" if stderr_append else "w"
@@ -282,7 +267,6 @@ def run_command(line):
 
         sys.stdout.write(f"[{job_num}] {process.pid}\n")
         sys.stdout.flush()
-
         return
     else:
         try:
