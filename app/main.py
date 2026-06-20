@@ -103,6 +103,40 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
 BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
+def format_jobs_output():
+    """
+    Builds the text output for the `jobs` builtin, listing all currently
+    running background jobs in the format:
+
+        [1]+  Running                 sleep 10 &
+
+    - Job number in brackets
+    - '+' marker for the most recent job (last one added), '-' for others
+      (not required by this stage since only one job is tested, but this
+      sets up correctly for multi-job stages later)
+    - Two spaces
+    - Status, left-justified and padded to 24 characters total
+    - The command string, with a trailing ' &' appended
+    """
+    lines = []
+    running_jobs = [job for job in background_jobs if job["process"].poll() is None]
+
+    for idx, job in enumerate(running_jobs):
+        # Most recently added running job gets '+', others get '-'.
+        if idx == len(running_jobs) - 1:
+            marker = "+"
+        else:
+            marker = "-"
+
+        status = "Running"
+        status_field = status.ljust(24)
+        command_display = job["command"] + " &"
+
+        lines.append(f"[{job['job_num']}]{marker}  {status_field}{command_display}")
+
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def run_command(line):
     global next_job_num
 
@@ -151,8 +185,8 @@ def run_command(line):
         return
 
     if cmd_name == "jobs":
-        # Empty implementation for now: no background jobs tracked yet,
-        # so this produces no output and just returns.
+        output_text = format_jobs_output()
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
     if cmd_name == "type":
@@ -199,6 +233,7 @@ def run_command(line):
 
     if is_background:
         # Run in background: Popen without wait()/communicate().
+        # Inherit shell's stdio by default (sys.stdout/sys.stderr) unless redirected.
         process = subprocess.Popen(
             [cmd_name] + args,
             stdout=stdout_target,
@@ -219,11 +254,6 @@ def run_command(line):
         sys.stdout.write(f"[{job_num}] {process.pid}\n")
         sys.stdout.flush()
 
-        # Note: we intentionally do NOT close stdout_target/stderr_target
-        # here if they're file handles, since the background process is
-        # still writing to them. They'll be released when the process
-        # exits and Python garbage collects, or you can track and close
-        # them later when reaping the job (future stage).
         return
     else:
         try:
