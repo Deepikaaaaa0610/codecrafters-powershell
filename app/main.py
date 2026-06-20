@@ -5,7 +5,6 @@ import shlex
 
 
 background_jobs = []
-next_job_num = 1
 
 
 def parse_redirection(tokens):
@@ -100,6 +99,18 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
 BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
+def get_next_job_num():
+    """
+    Computes the next job number to assign:
+    - 1 if the job table is empty
+    - otherwise, one more than the highest job number currently in the table
+    This allows job numbers to be recycled once jobs finish and are removed.
+    """
+    if not background_jobs:
+        return 1
+    return max(job["job_num"] for job in background_jobs) + 1
+
+
 def _compute_markers(job_list):
     """
     Given the full set of currently tracked jobs (Running + Done, before
@@ -131,11 +142,6 @@ def reap_finished_jobs():
     """
     Shared reaping logic used both automatically (before each prompt) and
     by the `jobs` builtin.
-
-    Computes markers ONCE across the full current job list (before removing
-    anything), so Done and Running jobs are scored consistently against the
-    same snapshot. Then builds Done lines, removes those jobs, and returns
-    the Done lines.
     """
     global background_jobs
 
@@ -160,11 +166,6 @@ def reap_finished_jobs():
 def format_jobs_output():
     """
     Builds the text output for the `jobs` builtin.
-
-    Computes markers ONCE across the full current job list (Running + Done),
-    builds lines for ALL jobs (Done and Running) using that single marker
-    snapshot, displays them in ascending job_num order, then removes the
-    Done ones from background_jobs.
     """
     global background_jobs
 
@@ -215,8 +216,6 @@ def find_in_path(cmd_name):
 
 
 def run_command(line):
-    global next_job_num
-
     tokens = shlex.split(line)
     if not tokens:
         return
@@ -313,8 +312,7 @@ def run_command(line):
             stderr=stderr_target,
         )
 
-        job_num = next_job_num
-        next_job_num += 1
+        job_num = get_next_job_num()
 
         background_jobs.append({
             "job_num": job_num,
