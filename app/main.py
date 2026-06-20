@@ -6,12 +6,14 @@ import shlex
 
 def parse_redirection(tokens):
     """
-    Scans tokens for output redirection operators (>, 1>, 2>).
-    Returns (command_tokens, stdout_file, stderr_file).
-    Either file is None if that redirection wasn't found.
+    Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>).
+    Returns (command_tokens, stdout_file, stdout_append, stderr_file).
+    stdout_append is True if the operator was >> or 1>> (append mode),
+    False if it was > or 1> (overwrite mode).
     """
     command_tokens = []
     stdout_file = None
+    stdout_append = False
     stderr_file = None
     i = 0
     while i < len(tokens):
@@ -19,6 +21,16 @@ def parse_redirection(tokens):
         if token in (">", "1>"):
             if i + 1 < len(tokens):
                 stdout_file = tokens[i + 1]
+                stdout_append = False
+                i += 2
+                continue
+            else:
+                i += 1
+                continue
+        elif token in (">>", "1>>"):
+            if i + 1 < len(tokens):
+                stdout_file = tokens[i + 1]
+                stdout_append = True
                 i += 2
                 continue
             else:
@@ -34,7 +46,7 @@ def parse_redirection(tokens):
                 continue
         command_tokens.append(token)
         i += 1
-    return command_tokens, stdout_file, stderr_file
+    return command_tokens, stdout_file, stdout_append, stderr_file
 
 
 def ensure_parent_dir(filepath):
@@ -43,7 +55,7 @@ def ensure_parent_dir(filepath):
         os.makedirs(parent, exist_ok=True)
 
 
-def write_builtin_output(text, stdout_file, stderr_file):
+def write_builtin_output(text, stdout_file, stdout_append, stderr_file):
     """
     Builtins (echo, pwd) only ever produce stdout (no errors here),
     so we only need to honor stdout_file. If stderr_file was given,
@@ -52,12 +64,12 @@ def write_builtin_output(text, stdout_file, stderr_file):
     """
     if stderr_file:
         ensure_parent_dir(stderr_file)
-        # Touch/create the file (and overwrite) even though nothing is written to it.
         open(stderr_file, "w").close()
 
     if stdout_file:
         ensure_parent_dir(stdout_file)
-        with open(stdout_file, "w") as f:
+        mode = "a" if stdout_append else "w"
+        with open(stdout_file, mode) as f:
             f.write(text)
     else:
         sys.stdout.write(text)
@@ -68,7 +80,7 @@ def run_command(line):
     if not tokens:
         return
 
-    command_tokens, stdout_file, stderr_file = parse_redirection(tokens)
+    command_tokens, stdout_file, stdout_append, stderr_file = parse_redirection(tokens)
     if not command_tokens:
         return
 
@@ -81,12 +93,12 @@ def run_command(line):
 
     if cmd_name == "echo":
         output_text = " ".join(args) + "\n"
-        write_builtin_output(output_text, stdout_file, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
         return
 
     if cmd_name == "pwd":
         output_text = os.getcwd() + "\n"
-        write_builtin_output(output_text, stdout_file, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
         return
 
     if cmd_name == "cd":
@@ -114,7 +126,7 @@ def run_command(line):
                 output_text = f"{name} is {path}\n"
             else:
                 output_text = f"{name}: not found\n"
-        write_builtin_output(output_text, stdout_file, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
         return
 
     # --- Handle external commands ---
@@ -132,7 +144,8 @@ def run_command(line):
     # Prepare stdout target
     if stdout_file:
         ensure_parent_dir(stdout_file)
-        stdout_target = open(stdout_file, "w")
+        mode = "a" if stdout_append else "w"
+        stdout_target = open(stdout_file, mode)
     else:
         stdout_target = sys.stdout
 
