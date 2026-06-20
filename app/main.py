@@ -62,11 +62,6 @@ def parse_redirection(tokens):
 
 
 def parse_background(tokens):
-    """
-    Checks if the last token is '&'. If so, strips it and returns
-    (remaining_tokens, is_background=True). Otherwise returns
-    (tokens, is_background=False).
-    """
     if tokens and tokens[-1] == "&":
         return tokens[:-1], True
     return tokens, False
@@ -75,8 +70,6 @@ def parse_background(tokens):
 def split_pipeline(tokens):
     """
     Splits a token list on '|' into a list of command-token-lists.
-    E.g. ['cat', 'f', '|', 'wc'] -> [['cat', 'f'], ['wc']]
-    If there's no '|', returns a single-element list containing all tokens.
     """
     segments = []
     current = []
@@ -211,18 +204,63 @@ def find_in_path(cmd_name):
     return None
 
 
+def execute_builtin_for_pipeline(cmd_name, args, stdout_file, stdout_append, stderr_file, stderr_append):
+    """
+    Executes a builtin command's logic, returning the text it would write
+    to stdout and to stderr (without doing the actual I/O). Used by the
+    in-process fork-based builtin runner in a pipeline so it can write
+    that text to the correct fds (pipe or file).
+
+    Returns (stdout_text, stderr_text, should_exit, exit_code).
+    """
+    if cmd_name == "exit":
+        return "", "", True, (int(args[0]) if args else 0)
+
+    if cmd_name == "echo":
+        return " ".join(args) + "\n", "", False, 0
+
+    if cmd_name == "pwd":
+        return os.getcwd() + "\n", "", False, 0
+
+    if cmd_name == "cd":
+        target = args[0] if args else os.environ.get("HOME", "/")
+        try:
+            os.chdir(os.path.expanduser(target))
+            return "", "", False, 0
+        except FileNotFoundError:
+            return "", f"cd: {target}: No such file or directory\n", False, 0
+
+    if cmd_name == "jobs":
+        return format_jobs_output(), "", False, 0
+
+    if cmd_name == "type":
+        name = args[0] if args else ""
+        if name in BUILTIN_NAMES:
+            return f"{name} is a shell builtin\n", "", False, 0
+        else:
+            path = find_in_path(name)
+            if path:
+                return f"{name} is {path}\n", "", False, 0
+            else:
+                return f"{name}: not found\n", "", False, 0
+
+    # Shouldn't reach here for known builtins.
+    return "", "", False, 0
+
+
 def run_pipeline(segments, is_background):
     """
-    Runs a pipeline of 2+ external commands connected via pipes.
-    segments: list of token-lists, e.g. [['cat', 'f'], ['wc']]
-    Each segment is parsed for its own redirection (only the FIRST segment's
-    stdin and LAST segment's stdout/stderr redirection matter in a simple
-    pipeline, but we parse redirection per-segment for generality).
+    Runs a pipeline of 2+ commands (external and/or builtin) connected via
+    pipes.
 
-    Builds real OS-level pipes between consecutive commands via
-    subprocess.Popen's stdout=PIPE / stdin=prev.stdout chaining, and lets
-    each process inherit the shell's stdout/stderr unless that specific
-    segment has its own redirection.
+    External commands use subprocess.Popen as before.
+    Builtin commands are run via os.fork(): the child process redirects its
+    stdin/stdout/stderr to the appropriate pipe fds (or inherits the
+    shell's, or opens a redirection file), executes the builtin logic
+    in-process, writes the output, then calls os._exit() -- this lets a
+    builtin participate in a pipeline exactly like an external command
+    would, without needing exec() (the builtin logic is pure Python, not
+    a separate executable).
     """
     n = len(segments)
     parsed_segments = []
@@ -233,94 +271,183 @@ def run_pipeline(segments, is_background):
             return
         parsed_segments.append((cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append))
 
-    # Validate all commands exist in PATH before launching any of them.
+    # Validate all EXTERNAL commands exist in PATH before launching anything.
     for cmd_tokens, *_ in parsed_segments:
         cmd_name = cmd_tokens[0]
-        if find_in_path(cmd_name) is None:
+        if cmd_name not in BUILTIN_NAMES and find_in_path(cmd_name) is None:
             sys.stderr.write(f"{cmd_name}: command not found\n")
             return
 
-    processes = []
-    prev_stdout = None  # stdout pipe-read-end of the previous process
+    processes = []       # list of dicts: {"kind": "external"/"builtin", "popen": Popen or None, "pid": int}
+    prev_read_fd = None  # read-end fd of the previous pipe (int), or None
 
     for idx, (cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append) in enumerate(parsed_segments):
         cmd_name = cmd_tokens[0]
         args = cmd_tokens[1:]
-
-        # stdin: from previous process's stdout pipe, or inherited if first segment.
-        stdin_target = prev_stdout if prev_stdout is not None else None
-
         is_last = (idx == n - 1)
+        is_builtin = cmd_name in BUILTIN_NAMES
 
-        # stdout: pipe to next process, unless this is the last segment.
-        # If the last segment has explicit redirection, honor that instead
-        # of the terminal.
-        opened_stdout_file = None
-        opened_stderr_file = None
-
+        # Create a new pipe for this segment's stdout if it's not the last segment.
         if not is_last:
-            stdout_target = subprocess.PIPE
+            pipe_read_fd, pipe_write_fd = os.pipe()
         else:
-            if stdout_file:
-                ensure_parent_dir(stdout_file)
-                mode = "a" if stdout_append else "w"
-                opened_stdout_file = open(stdout_file, mode)
-                stdout_target = opened_stdout_file
+            pipe_read_fd, pipe_write_fd = None, None
+
+        if is_builtin:
+            pid = os.fork()
+            if pid == 0:
+                # --- Child process running the builtin ---
+                try:
+                    # Wire up stdin.
+                    if prev_read_fd is not None:
+                        os.dup2(prev_read_fd, sys.stdin.fileno())
+                        os.close(prev_read_fd)
+                    if pipe_read_fd is not None:
+                        os.close(pipe_read_fd)  # child doesn't read from its own output pipe
+
+                    # Wire up stdout.
+                    if not is_last:
+                        os.dup2(pipe_write_fd, sys.stdout.fileno())
+                        os.close(pipe_write_fd)
+                    elif stdout_file:
+                        ensure_parent_dir(stdout_file)
+                        mode_flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if stdout_append else os.O_TRUNC)
+                        fd = os.open(stdout_file, mode_flags, 0o644)
+                        os.dup2(fd, sys.stdout.fileno())
+                        os.close(fd)
+                    # else: inherit shell's stdout (do nothing)
+
+                    # Wire up stderr.
+                    if stderr_file:
+                        ensure_parent_dir(stderr_file)
+                        mode_flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if stderr_append else os.O_TRUNC)
+                        fd = os.open(stderr_file, mode_flags, 0o644)
+                        os.dup2(fd, sys.stderr.fileno())
+                        os.close(fd)
+                    # else: inherit shell's stderr (do nothing)
+
+                    stdout_text, stderr_text, should_exit, exit_code = execute_builtin_for_pipeline(
+                        cmd_name, args, stdout_file, stdout_append, stderr_file, stderr_append
+                    )
+
+                    if stdout_text:
+                        os.write(sys.stdout.fileno(), stdout_text.encode())
+                    if stderr_text:
+                        os.write(sys.stderr.fileno(), stderr_text.encode())
+
+                    os._exit(exit_code if should_exit else 0)
+                except Exception:
+                    os._exit(1)
             else:
-                stdout_target = None  # inherit shell's stdout
-
-        if stderr_file:
-            ensure_parent_dir(stderr_file)
-            mode = "a" if stderr_append else "w"
-            opened_stderr_file = open(stderr_file, mode)
-            stderr_target = opened_stderr_file
+                # --- Parent: just record the child pid ---
+                processes.append({"kind": "builtin", "popen": None, "pid": pid})
         else:
-            stderr_target = None  # inherit shell's stderr
+            # --- External command: use Popen as before ---
+            stdin_target = prev_read_fd if prev_read_fd is not None else None
 
-        process = subprocess.Popen(
-            [cmd_name] + args,
-            stdin=stdin_target,
-            stdout=stdout_target,
-            stderr=stderr_target,
-        )
+            opened_stdout_file = None
+            opened_stderr_file = None
 
-        # Close our reference to the previous process's read-end now that
-        # the child has inherited it; this lets the previous process see
-        # EOF correctly when it finishes writing (important for pipes).
-        if prev_stdout is not None:
-            prev_stdout.close()
+            if not is_last:
+                stdout_target = pipe_write_fd
+            else:
+                if stdout_file:
+                    ensure_parent_dir(stdout_file)
+                    mode = "a" if stdout_append else "w"
+                    opened_stdout_file = open(stdout_file, mode)
+                    stdout_target = opened_stdout_file
+                else:
+                    stdout_target = None
 
-        # Close file handles we opened for redirection (the child has its
-        # own duplicated fd now); except keep tracking for cleanup info.
-        if opened_stdout_file is not None:
-            opened_stdout_file.close()
-        if opened_stderr_file is not None:
-            opened_stderr_file.close()
+            if stderr_file:
+                ensure_parent_dir(stderr_file)
+                mode = "a" if stderr_append else "w"
+                opened_stderr_file = open(stderr_file, mode)
+                stderr_target = opened_stderr_file
+            else:
+                stderr_target = None
 
-        processes.append(process)
-        prev_stdout = process.stdout  # PIPE read-end for the next iteration (None if not piped)
+            process = subprocess.Popen(
+                [cmd_name] + args,
+                stdin=stdin_target,
+                stdout=stdout_target,
+                stderr=stderr_target,
+            )
+
+            if opened_stdout_file is not None:
+                opened_stdout_file.close()
+            if opened_stderr_file is not None:
+                opened_stderr_file.close()
+            if pipe_write_fd is not None:
+                os.close(pipe_write_fd)
+
+            processes.append({"kind": "external", "popen": process, "pid": process.pid})
+
+        # Common cleanup: close fds the parent no longer needs.
+        if prev_read_fd is not None:
+            try:
+                os.close(prev_read_fd)
+            except OSError:
+                pass
+        if is_builtin and pipe_write_fd is not None:
+            os.close(pipe_write_fd)
+
+        prev_read_fd = pipe_read_fd
 
     if is_background:
-        # Track the LAST process as the representative job (matches common
-        # shell behavior where $! refers to the last command in a pipeline).
         job_num = get_next_job_num()
-        last_process = processes[-1]
+        last_proc_info = processes[-1]
         command_str = " | ".join(" ".join(seg) for seg in segments)
+
+        # For job tracking we need a Popen-like object with .poll()/.pid.
+        # If the last segment was a builtin (fork), wrap it minimally.
+        if last_proc_info["kind"] == "external":
+            tracked_process = last_proc_info["popen"]
+        else:
+            tracked_process = _ForkedProcessHandle(last_proc_info["pid"])
 
         background_jobs.append({
             "job_num": job_num,
-            "pid": last_process.pid,
-            "process": last_process,
+            "pid": last_proc_info["pid"],
+            "process": tracked_process,
             "command": command_str,
         })
 
-        sys.stdout.write(f"[{job_num}] {last_process.pid}\n")
+        sys.stdout.write(f"[{job_num}] {last_proc_info['pid']}\n")
         sys.stdout.flush()
         return
     else:
-        # Foreground: wait for all processes to finish.
-        for process in processes:
-            process.wait()
+        for proc_info in processes:
+            if proc_info["kind"] == "external":
+                proc_info["popen"].wait()
+            else:
+                os.waitpid(proc_info["pid"], 0)
+
+
+class _ForkedProcessHandle:
+    """
+    Minimal Popen-like wrapper around a forked child PID, so background
+    job tracking (which calls .poll() and reads .pid) works uniformly
+    whether the last pipeline segment was external (real Popen) or a
+    builtin (raw os.fork() child).
+    """
+    def __init__(self, pid):
+        self.pid = pid
+        self._returncode = None
+
+    def poll(self):
+        if self._returncode is not None:
+            return self._returncode
+        try:
+            wpid, status = os.waitpid(self.pid, os.WNOHANG)
+            if wpid == 0:
+                return None  # still running
+            self._returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+            return self._returncode
+        except ChildProcessError:
+            # Already reaped elsewhere; treat as finished.
+            self._returncode = 0
+            return self._returncode
 
 
 def run_command(line):
@@ -332,7 +459,6 @@ def run_command(line):
     if not tokens:
         return
 
-    # Check if this is a pipeline (contains '|').
     if "|" in tokens:
         segments = split_pipeline(tokens)
         run_pipeline(segments, is_background)
@@ -345,7 +471,6 @@ def run_command(line):
     cmd_name = command_tokens[0]
     args = command_tokens[1:]
 
-    # --- Builtins ---
     if cmd_name == "exit":
         sys.exit(int(args[0]) if args else 0)
 
@@ -392,7 +517,6 @@ def run_command(line):
         write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
-    # --- External commands ---
     full_path = find_in_path(cmd_name)
     if full_path is None:
         err_text = f"{cmd_name}: command not found\n"
