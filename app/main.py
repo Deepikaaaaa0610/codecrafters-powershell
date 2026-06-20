@@ -105,35 +105,47 @@ BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 def format_jobs_output():
     """
-    Builds the text output for the `jobs` builtin, listing all currently
-    running background jobs in the format:
+    Builds the text output for the `jobs` builtin, listing all background
+    jobs (both Running and Done), in the format:
 
         [1]   Running                 sleep 10 &
         [2]-  Running                 sleep 20 &
-        [3]+  Running                 sleep 30 &
+        [3]+  Done                    sleep 1
 
     Rules:
     - Jobs are displayed in order by job number (ascending).
-    - The most recently STARTED job gets '+' (the "current" job).
-    - The second most recently started job gets '-' (the "previous" job).
-    - All other jobs get a single space in the marker column.
-
-    Note: "most recently started" is based on job_num (higher = more recent),
-    not insertion order in the list, since the list is always appended to in
-    order anyway. We only consider jobs still running.
+    - The most recently STARTED job (by job_num) gets '+' among jobs still
+      considered for marker purposes; second most recent gets '-'; rest get
+      a space. (Marker logic is based on all known jobs being listed here,
+      consistent with prior stage.)
+    - 'Running' jobs show a trailing ' &' on the command; 'Done' jobs do not.
+    - After this call, any 'Done' jobs are removed from background_jobs so
+      they won't appear in subsequent `jobs` calls (one-time display, i.e.
+      reaping).
     """
-    running_jobs = [job for job in background_jobs if job["process"].poll() is None]
+    global background_jobs
 
-    # Sort by job_num descending to find the most recent and second most recent.
-    by_recency = sorted(running_jobs, key=lambda j: j["job_num"], reverse=True)
+    # First, determine status for every tracked job without removing yet,
+    # so marker assignment (+/-) considers all currently tracked jobs.
+    job_statuses = []  # list of (job, status) where status is "Running" or "Done"
+    for job in background_jobs:
+        if job["process"].poll() is None:
+            job_statuses.append((job, "Running"))
+        else:
+            job_statuses.append((job, "Done"))
+
+    # Determine current (+) and previous (-) markers based on job_num recency
+    # across ALL tracked jobs (matching prior stage's marker semantics).
+    by_recency = sorted(background_jobs, key=lambda j: j["job_num"], reverse=True)
     current_job_num = by_recency[0]["job_num"] if len(by_recency) >= 1 else None
     previous_job_num = by_recency[1]["job_num"] if len(by_recency) >= 2 else None
 
     # Display in ascending order by job number.
-    by_job_num = sorted(running_jobs, key=lambda j: j["job_num"])
+    by_job_num = sorted(job_statuses, key=lambda pair: pair[0]["job_num"])
 
     lines = []
-    for job in by_job_num:
+    done_job_nums = []
+    for job, status in by_job_num:
         if job["job_num"] == current_job_num:
             marker = "+"
         elif job["job_num"] == previous_job_num:
@@ -141,11 +153,18 @@ def format_jobs_output():
         else:
             marker = " "
 
-        status = "Running"
         status_field = status.ljust(24)
-        command_display = job["command"] + " &"
+        if status == "Running":
+            command_display = job["command"] + " &"
+        else:
+            command_display = job["command"]
+            done_job_nums.append(job["job_num"])
 
         lines.append(f"[{job['job_num']}]{marker}  {status_field}{command_display}")
+
+    # Reap: remove Done jobs from background_jobs after building this output.
+    if done_job_nums:
+        background_jobs = [j for j in background_jobs if j["job_num"] not in done_job_nums]
 
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -245,7 +264,6 @@ def run_command(line):
         stderr_target = sys.stderr
 
     if is_background:
-        # Run in background: Popen without wait()/communicate().
         process = subprocess.Popen(
             [cmd_name] + args,
             stdout=stdout_target,
@@ -262,7 +280,6 @@ def run_command(line):
             "command": " ".join([cmd_name] + args),
         })
 
-        # Print job notification: [JOB_NUMBER] PID
         sys.stdout.write(f"[{job_num}] {process.pid}\n")
         sys.stdout.flush()
 
