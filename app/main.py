@@ -6,28 +6,61 @@ import shlex
 
 def parse_redirection(tokens):
     """
-    Scans tokens for output redirection operators (> or 1>).
-    Returns (command_tokens, output_file) where output_file is None
-    if no redirection was found.
+    Scans tokens for output redirection operators (>, 1>, 2>).
+    Returns (command_tokens, stdout_file, stderr_file).
+    Either file is None if that redirection wasn't found.
     """
     command_tokens = []
-    output_file = None
+    stdout_file = None
+    stderr_file = None
     i = 0
     while i < len(tokens):
         token = tokens[i]
         if token in (">", "1>"):
-            # The next token should be the filename
             if i + 1 < len(tokens):
-                output_file = tokens[i + 1]
+                stdout_file = tokens[i + 1]
                 i += 2
                 continue
             else:
-                # Malformed redirection, just skip the operator
+                i += 1
+                continue
+        elif token == "2>":
+            if i + 1 < len(tokens):
+                stderr_file = tokens[i + 1]
+                i += 2
+                continue
+            else:
                 i += 1
                 continue
         command_tokens.append(token)
         i += 1
-    return command_tokens, output_file
+    return command_tokens, stdout_file, stderr_file
+
+
+def ensure_parent_dir(filepath):
+    parent = os.path.dirname(filepath)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def write_builtin_output(text, stdout_file, stderr_file):
+    """
+    Builtins (echo, pwd) only ever produce stdout (no errors here),
+    so we only need to honor stdout_file. If stderr_file was given,
+    we still need to create that file (empty), per spec ("files are
+    created if they don't exist").
+    """
+    if stderr_file:
+        ensure_parent_dir(stderr_file)
+        # Touch/create the file (and overwrite) even though nothing is written to it.
+        open(stderr_file, "w").close()
+
+    if stdout_file:
+        ensure_parent_dir(stdout_file)
+        with open(stdout_file, "w") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
 
 
 def run_command(line):
@@ -35,7 +68,7 @@ def run_command(line):
     if not tokens:
         return
 
-    command_tokens, output_file = parse_redirection(tokens)
+    command_tokens, stdout_file, stderr_file = parse_redirection(tokens)
     if not command_tokens:
         return
 
@@ -48,22 +81,12 @@ def run_command(line):
 
     if cmd_name == "echo":
         output_text = " ".join(args) + "\n"
-        if output_file:
-            os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-            with open(output_file, "w") as f:
-                f.write(output_text)
-        else:
-            sys.stdout.write(output_text)
+        write_builtin_output(output_text, stdout_file, stderr_file)
         return
 
     if cmd_name == "pwd":
         output_text = os.getcwd() + "\n"
-        if output_file:
-            os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-            with open(output_file, "w") as f:
-                f.write(output_text)
-        else:
-            sys.stdout.write(output_text)
+        write_builtin_output(output_text, stdout_file, stderr_file)
         return
 
     if cmd_name == "cd":
@@ -71,36 +94,62 @@ def run_command(line):
         try:
             os.chdir(os.path.expanduser(target))
         except FileNotFoundError:
-            sys.stderr.write(f"cd: {target}: No such file or directory\n")
+            err_text = f"cd: {target}: No such file or directory\n"
+            if stderr_file:
+                ensure_parent_dir(stderr_file)
+                with open(stderr_file, "w") as f:
+                    f.write(err_text)
+            else:
+                sys.stderr.write(err_text)
         return
 
     if cmd_name == "type":
-        # Simplified type builtin
         builtins = {"echo", "exit", "type", "pwd", "cd"}
         name = args[0] if args else ""
         if name in builtins:
-            sys.stdout.write(f"{name} is a shell builtin\n")
+            output_text = f"{name} is a shell builtin\n"
         else:
             path = find_in_path(name)
             if path:
-                sys.stdout.write(f"{name} is {path}\n")
+                output_text = f"{name} is {path}\n"
             else:
-                sys.stdout.write(f"{name}: not found\n")
+                output_text = f"{name}: not found\n"
+        write_builtin_output(output_text, stdout_file, stderr_file)
         return
 
     # --- Handle external commands ---
     full_path = find_in_path(cmd_name)
     if full_path is None:
-        sys.stderr.write(f"{cmd_name}: command not found\n")
+        err_text = f"{cmd_name}: command not found\n"
+        if stderr_file:
+            ensure_parent_dir(stderr_file)
+            with open(stderr_file, "w") as f:
+                f.write(err_text)
+        else:
+            sys.stderr.write(err_text)
         return
 
-    if output_file:
-        os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-        with open(output_file, "w") as out_f:
-            # stdout -> file, stderr stays connected to terminal
-            subprocess.run([cmd_name] + args, stdout=out_f, stderr=sys.stderr)
+    # Prepare stdout target
+    if stdout_file:
+        ensure_parent_dir(stdout_file)
+        stdout_target = open(stdout_file, "w")
     else:
-        subprocess.run([cmd_name] + args)
+        stdout_target = sys.stdout
+
+    # Prepare stderr target
+    if stderr_file:
+        ensure_parent_dir(stderr_file)
+        stderr_target = open(stderr_file, "w")
+    else:
+        stderr_target = sys.stderr
+
+    try:
+        subprocess.run([cmd_name] + args, stdout=stdout_target, stderr=stderr_target)
+    finally:
+        if stdout_file:
+            stdout_target.close()
+        if stderr_file:
+            stderr_target.close()
 
 
 def find_in_path(cmd_name):
