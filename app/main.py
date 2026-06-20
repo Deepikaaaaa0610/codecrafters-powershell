@@ -72,6 +72,24 @@ def parse_background(tokens):
     return tokens, False
 
 
+def split_pipeline(tokens):
+    """
+    Splits a token list on '|' into a list of command-token-lists.
+    E.g. ['cat', 'f', '|', 'wc'] -> [['cat', 'f'], ['wc']]
+    If there's no '|', returns a single-element list containing all tokens.
+    """
+    segments = []
+    current = []
+    for token in tokens:
+        if token == "|":
+            segments.append(current)
+            current = []
+        else:
+            current.append(token)
+    segments.append(current)
+    return segments
+
+
 def ensure_parent_dir(filepath):
     parent = os.path.dirname(filepath)
     if parent:
@@ -100,23 +118,12 @@ BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
 def get_next_job_num():
-    """
-    Computes the next job number to assign:
-    - 1 if the job table is empty
-    - otherwise, one more than the highest job number currently in the table
-    This allows job numbers to be recycled once jobs finish and are removed.
-    """
     if not background_jobs:
         return 1
     return max(job["job_num"] for job in background_jobs) + 1
 
 
 def _compute_markers(job_list):
-    """
-    Given the full set of currently tracked jobs (Running + Done, before
-    any reaping), returns a dict job_num -> marker ('+', '-', or ' ').
-    Based on job_num recency: highest = '+', second highest = '-', rest = ' '.
-    """
     sorted_by_recency = sorted(job_list, key=lambda j: j["job_num"], reverse=True)
     markers = {}
     for idx, job in enumerate(sorted_by_recency):
@@ -139,10 +146,6 @@ def _format_line(job, status, marker):
 
 
 def reap_finished_jobs():
-    """
-    Shared reaping logic used both automatically (before each prompt) and
-    by the `jobs` builtin.
-    """
     global background_jobs
 
     if not background_jobs:
@@ -164,9 +167,6 @@ def reap_finished_jobs():
 
 
 def format_jobs_output():
-    """
-    Builds the text output for the `jobs` builtin.
-    """
     global background_jobs
 
     if not background_jobs:
@@ -195,10 +195,6 @@ def format_jobs_output():
 
 
 def print_auto_reaped_jobs():
-    """
-    Called before each prompt. Reaps finished jobs and prints their
-    'Done' lines directly to the terminal.
-    """
     done_lines = reap_finished_jobs()
     for line in done_lines:
         sys.stdout.write(line + "\n")
@@ -215,6 +211,118 @@ def find_in_path(cmd_name):
     return None
 
 
+def run_pipeline(segments, is_background):
+    """
+    Runs a pipeline of 2+ external commands connected via pipes.
+    segments: list of token-lists, e.g. [['cat', 'f'], ['wc']]
+    Each segment is parsed for its own redirection (only the FIRST segment's
+    stdin and LAST segment's stdout/stderr redirection matter in a simple
+    pipeline, but we parse redirection per-segment for generality).
+
+    Builds real OS-level pipes between consecutive commands via
+    subprocess.Popen's stdout=PIPE / stdin=prev.stdout chaining, and lets
+    each process inherit the shell's stdout/stderr unless that specific
+    segment has its own redirection.
+    """
+    n = len(segments)
+    parsed_segments = []
+    for seg_tokens in segments:
+        cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append = parse_redirection(seg_tokens)
+        if not cmd_tokens:
+            sys.stderr.write("syntax error: empty command in pipeline\n")
+            return
+        parsed_segments.append((cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append))
+
+    # Validate all commands exist in PATH before launching any of them.
+    for cmd_tokens, *_ in parsed_segments:
+        cmd_name = cmd_tokens[0]
+        if find_in_path(cmd_name) is None:
+            sys.stderr.write(f"{cmd_name}: command not found\n")
+            return
+
+    processes = []
+    prev_stdout = None  # stdout pipe-read-end of the previous process
+
+    for idx, (cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append) in enumerate(parsed_segments):
+        cmd_name = cmd_tokens[0]
+        args = cmd_tokens[1:]
+
+        # stdin: from previous process's stdout pipe, or inherited if first segment.
+        stdin_target = prev_stdout if prev_stdout is not None else None
+
+        is_last = (idx == n - 1)
+
+        # stdout: pipe to next process, unless this is the last segment.
+        # If the last segment has explicit redirection, honor that instead
+        # of the terminal.
+        opened_stdout_file = None
+        opened_stderr_file = None
+
+        if not is_last:
+            stdout_target = subprocess.PIPE
+        else:
+            if stdout_file:
+                ensure_parent_dir(stdout_file)
+                mode = "a" if stdout_append else "w"
+                opened_stdout_file = open(stdout_file, mode)
+                stdout_target = opened_stdout_file
+            else:
+                stdout_target = None  # inherit shell's stdout
+
+        if stderr_file:
+            ensure_parent_dir(stderr_file)
+            mode = "a" if stderr_append else "w"
+            opened_stderr_file = open(stderr_file, mode)
+            stderr_target = opened_stderr_file
+        else:
+            stderr_target = None  # inherit shell's stderr
+
+        process = subprocess.Popen(
+            [cmd_name] + args,
+            stdin=stdin_target,
+            stdout=stdout_target,
+            stderr=stderr_target,
+        )
+
+        # Close our reference to the previous process's read-end now that
+        # the child has inherited it; this lets the previous process see
+        # EOF correctly when it finishes writing (important for pipes).
+        if prev_stdout is not None:
+            prev_stdout.close()
+
+        # Close file handles we opened for redirection (the child has its
+        # own duplicated fd now); except keep tracking for cleanup info.
+        if opened_stdout_file is not None:
+            opened_stdout_file.close()
+        if opened_stderr_file is not None:
+            opened_stderr_file.close()
+
+        processes.append(process)
+        prev_stdout = process.stdout  # PIPE read-end for the next iteration (None if not piped)
+
+    if is_background:
+        # Track the LAST process as the representative job (matches common
+        # shell behavior where $! refers to the last command in a pipeline).
+        job_num = get_next_job_num()
+        last_process = processes[-1]
+        command_str = " | ".join(" ".join(seg) for seg in segments)
+
+        background_jobs.append({
+            "job_num": job_num,
+            "pid": last_process.pid,
+            "process": last_process,
+            "command": command_str,
+        })
+
+        sys.stdout.write(f"[{job_num}] {last_process.pid}\n")
+        sys.stdout.flush()
+        return
+    else:
+        # Foreground: wait for all processes to finish.
+        for process in processes:
+            process.wait()
+
+
 def run_command(line):
     tokens = shlex.split(line)
     if not tokens:
@@ -222,6 +330,12 @@ def run_command(line):
 
     tokens, is_background = parse_background(tokens)
     if not tokens:
+        return
+
+    # Check if this is a pipeline (contains '|').
+    if "|" in tokens:
+        segments = split_pipeline(tokens)
+        run_pipeline(segments, is_background)
         return
 
     command_tokens, stdout_file, stdout_append, stderr_file, stderr_append = parse_redirection(tokens)
