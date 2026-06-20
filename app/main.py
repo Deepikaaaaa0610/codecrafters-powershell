@@ -108,25 +108,38 @@ def format_jobs_output():
     Builds the text output for the `jobs` builtin, listing all currently
     running background jobs in the format:
 
-        [1]+  Running                 sleep 10 &
+        [1]   Running                 sleep 10 &
+        [2]-  Running                 sleep 20 &
+        [3]+  Running                 sleep 30 &
 
-    - Job number in brackets
-    - '+' marker for the most recent job (last one added), '-' for others
-      (not required by this stage since only one job is tested, but this
-      sets up correctly for multi-job stages later)
-    - Two spaces
-    - Status, left-justified and padded to 24 characters total
-    - The command string, with a trailing ' &' appended
+    Rules:
+    - Jobs are displayed in order by job number (ascending).
+    - The most recently STARTED job gets '+' (the "current" job).
+    - The second most recently started job gets '-' (the "previous" job).
+    - All other jobs get a single space in the marker column.
+
+    Note: "most recently started" is based on job_num (higher = more recent),
+    not insertion order in the list, since the list is always appended to in
+    order anyway. We only consider jobs still running.
     """
-    lines = []
     running_jobs = [job for job in background_jobs if job["process"].poll() is None]
 
-    for idx, job in enumerate(running_jobs):
-        # Most recently added running job gets '+', others get '-'.
-        if idx == len(running_jobs) - 1:
+    # Sort by job_num descending to find the most recent and second most recent.
+    by_recency = sorted(running_jobs, key=lambda j: j["job_num"], reverse=True)
+    current_job_num = by_recency[0]["job_num"] if len(by_recency) >= 1 else None
+    previous_job_num = by_recency[1]["job_num"] if len(by_recency) >= 2 else None
+
+    # Display in ascending order by job number.
+    by_job_num = sorted(running_jobs, key=lambda j: j["job_num"])
+
+    lines = []
+    for job in by_job_num:
+        if job["job_num"] == current_job_num:
             marker = "+"
-        else:
+        elif job["job_num"] == previous_job_num:
             marker = "-"
+        else:
+            marker = " "
 
         status = "Running"
         status_field = status.ljust(24)
@@ -233,7 +246,6 @@ def run_command(line):
 
     if is_background:
         # Run in background: Popen without wait()/communicate().
-        # Inherit shell's stdio by default (sys.stdout/sys.stderr) unless redirected.
         process = subprocess.Popen(
             [cmd_name] + args,
             stdout=stdout_target,
