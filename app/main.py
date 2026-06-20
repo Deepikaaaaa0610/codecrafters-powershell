@@ -96,44 +96,20 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
 BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
-def format_jobs_output():
+def _build_job_lines(jobs_to_show):
     """
-    Builds the text output for the `jobs` builtin and reaps Done jobs.
-
-    Steps:
-    1. Determine status (Running/Done) for every currently tracked job
-       by polling its process, WITHOUT removing anything yet.
-    2. Compute markers (+/-/space) based on job_num across ALL currently
-       tracked jobs (Running and Done alike) -- this matches the spec's
-       examples, where a job that just became Done can still get '+'
-       if it has the highest job_num among tracked jobs at this moment.
-    3. Build display lines in ascending job_num order.
-    4. Remove (reap) any Done jobs from background_jobs so they won't
-       appear in the next call.
+    Given a list of (job_dict, status_str) pairs, builds the formatted
+    output lines, using markers computed across ALL currently tracked
+    background_jobs (Running and Done alike), matching prior-stage logic.
+    Returns a list of formatted strings (no trailing join/newline).
     """
-    global background_jobs
-
-    if not background_jobs:
-        return ""
-
-    # Step 1: snapshot status for every tracked job.
-    job_statuses = []  # list of (job_dict, status_str)
-    for job in background_jobs:
-        if job["process"].poll() is None:
-            job_statuses.append((job, "Running"))
-        else:
-            job_statuses.append((job, "Done"))
-
-    # Step 2: markers based on job_num recency across all tracked jobs right now.
     sorted_by_recency = sorted(background_jobs, key=lambda j: j["job_num"], reverse=True)
     current_job_num = sorted_by_recency[0]["job_num"] if len(sorted_by_recency) >= 1 else None
     previous_job_num = sorted_by_recency[1]["job_num"] if len(sorted_by_recency) >= 2 else None
 
-    # Step 3: display in ascending job_num order.
-    by_job_num = sorted(job_statuses, key=lambda pair: pair[0]["job_num"])
+    by_job_num = sorted(jobs_to_show, key=lambda pair: pair[0]["job_num"])
 
     lines = []
-    done_job_nums = []
     for job, status in by_job_num:
         if job["job_num"] == current_job_num:
             marker = "+"
@@ -147,15 +123,97 @@ def format_jobs_output():
             command_display = job["command"] + " &"
         else:
             command_display = job["command"]
-            done_job_nums.append(job["job_num"])
 
         lines.append(f"[{job['job_num']}]{marker}  {status_field}{command_display}")
 
-    # Step 4: reap Done jobs.
-    if done_job_nums:
-        background_jobs = [j for j in background_jobs if j["job_num"] not in done_job_nums]
+    return lines
 
+
+def reap_finished_jobs():
+    """
+    Shared reaping logic used both automatically (before each prompt) and
+    by the `jobs` builtin.
+
+    1. Polls every tracked background job.
+    2. For jobs that have exited, builds a 'Done' line (markers computed
+       across the full current job list, same as before).
+    3. Removes those jobs from background_jobs.
+    4. Returns the list of formatted 'Done' lines (possibly empty).
+
+    This does NOT print anything itself -- callers decide where the output
+    goes (terminal directly for auto-reap, or via write_builtin_output for
+    the `jobs` builtin so redirection still works there).
+    """
+    global background_jobs
+
+    if not background_jobs:
+        return []
+
+    done_pairs = []
+    for job in background_jobs:
+        if job["process"].poll() is not None:
+            done_pairs.append((job, "Done"))
+
+    if not done_pairs:
+        return []
+
+    done_lines = _build_job_lines(done_pairs)
+
+    done_job_nums = {job["job_num"] for job, _ in done_pairs}
+    background_jobs = [j for j in background_jobs if j["job_num"] not in done_job_nums]
+
+    return done_lines
+
+
+def format_jobs_output():
+    """
+    Builds the text output for the `jobs` builtin.
+
+    1. First reaps any finished jobs (shared logic), collecting their
+       'Done' lines.
+    2. Then builds 'Running' lines for everything still remaining.
+    3. Combines reaped 'Done' lines + remaining 'Running' lines, displayed
+       in ascending job_num order overall.
+    """
+    done_lines_with_nums = []
+    # We need job_num to merge-sort Done + Running lines together by job_num,
+    # so re-derive it from reap_finished_jobs by capturing job_nums before reaping.
+    # Simpler: capture done job nums BEFORE reaping by checking poll() ourselves here,
+    # then call shared reap to get lines + remove them, then build running lines.
+
+    pre_reap_job_nums_done = [job["job_num"] for job in background_jobs if job["process"].poll() is not None]
+
+    done_lines = reap_finished_jobs()  # this also removes them from background_jobs
+
+    # Pair done lines with their job_num for merge-sorting with running lines.
+    for job_num, line in zip(pre_reap_job_nums_done, done_lines):
+        done_lines_with_nums.append((job_num, line))
+
+    # Build Running lines for everything still tracked.
+    running_pairs = [(job, "Running") for job in background_jobs if job["process"].poll() is None]
+    running_lines = _build_job_lines(running_pairs)
+    running_lines_with_nums = [(job["job_num"], line) for job, line in zip(
+        sorted(background_jobs, key=lambda j: j["job_num"]), running_lines
+    )]
+
+    all_lines_with_nums = done_lines_with_nums + running_lines_with_nums
+    all_lines_with_nums.sort(key=lambda pair: pair[0])
+
+    lines = [line for _, line in all_lines_with_nums]
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def print_auto_reaped_jobs():
+    """
+    Called before each prompt. Reaps finished jobs and prints their
+    'Done' lines directly to the terminal (not subject to redirection,
+    since this isn't tied to any specific command).
+    """
+    done_lines = reap_finished_jobs()
+    for line in done_lines:
+        sys.stdout.write(line + "\n")
+    if done_lines:
+        sys.stdout.flush()
 
 
 def run_command(line):
@@ -289,6 +347,11 @@ def find_in_path(cmd_name):
 
 def main():
     while True:
+        # Automatic reaping happens BEFORE printing the prompt, and applies
+        # even for empty input or any command type (foreground, builtin,
+        # background launch).
+        print_auto_reaped_jobs()
+
         sys.stdout.write("$ ")
         sys.stdout.flush()
         try:
