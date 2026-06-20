@@ -77,7 +77,6 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
     if stderr_file:
         ensure_parent_dir(stderr_file)
         if stderr_append:
-            # Just ensure the file exists; don't touch existing content.
             if not os.path.exists(stderr_file):
                 open(stderr_file, "w").close()
         else:
@@ -90,6 +89,10 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
             f.write(text)
     else:
         sys.stdout.write(text)
+
+
+# List of builtin command names (used by `type`)
+BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
 def run_command(line):
@@ -133,10 +136,14 @@ def run_command(line):
                 sys.stderr.write(err_text)
         return
 
+    if cmd_name == "jobs":
+        # Empty implementation for now: no background jobs tracked yet,
+        # so this produces no output and just returns.
+        return
+
     if cmd_name == "type":
-        builtins = {"echo", "exit", "type", "pwd", "cd"}
         name = args[0] if args else ""
-        if name in builtins:
+        if name in BUILTIN_NAMES:
             output_text = f"{name} is a shell builtin\n"
         else:
             path = find_in_path(name)
