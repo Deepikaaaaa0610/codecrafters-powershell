@@ -6,15 +6,16 @@ import shlex
 
 def parse_redirection(tokens):
     """
-    Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>).
-    Returns (command_tokens, stdout_file, stdout_append, stderr_file).
-    stdout_append is True if the operator was >> or 1>> (append mode),
-    False if it was > or 1> (overwrite mode).
+    Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>, 2>>).
+    Returns (command_tokens, stdout_file, stdout_append, stderr_file, stderr_append).
+    *_append is True if the operator was the doubled form (>>, 1>>, 2>>),
+    False if it was the single form (>, 1>, 2>).
     """
     command_tokens = []
     stdout_file = None
     stdout_append = False
     stderr_file = None
+    stderr_append = False
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -39,6 +40,16 @@ def parse_redirection(tokens):
         elif token == "2>":
             if i + 1 < len(tokens):
                 stderr_file = tokens[i + 1]
+                stderr_append = False
+                i += 2
+                continue
+            else:
+                i += 1
+                continue
+        elif token == "2>>":
+            if i + 1 < len(tokens):
+                stderr_file = tokens[i + 1]
+                stderr_append = True
                 i += 2
                 continue
             else:
@@ -46,7 +57,7 @@ def parse_redirection(tokens):
                 continue
         command_tokens.append(token)
         i += 1
-    return command_tokens, stdout_file, stdout_append, stderr_file
+    return command_tokens, stdout_file, stdout_append, stderr_file, stderr_append
 
 
 def ensure_parent_dir(filepath):
@@ -55,16 +66,22 @@ def ensure_parent_dir(filepath):
         os.makedirs(parent, exist_ok=True)
 
 
-def write_builtin_output(text, stdout_file, stdout_append, stderr_file):
+def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_append):
     """
     Builtins (echo, pwd) only ever produce stdout (no errors here),
     so we only need to honor stdout_file. If stderr_file was given,
-    we still need to create that file (empty), per spec ("files are
-    created if they don't exist").
+    we still need to create that file (touch it) since builtins won't
+    write anything to it, per spec ("files are created if they don't exist").
+    For append mode on an empty write, we must NOT truncate existing content.
     """
     if stderr_file:
         ensure_parent_dir(stderr_file)
-        open(stderr_file, "w").close()
+        if stderr_append:
+            # Just ensure the file exists; don't touch existing content.
+            if not os.path.exists(stderr_file):
+                open(stderr_file, "w").close()
+        else:
+            open(stderr_file, "w").close()
 
     if stdout_file:
         ensure_parent_dir(stdout_file)
@@ -80,7 +97,7 @@ def run_command(line):
     if not tokens:
         return
 
-    command_tokens, stdout_file, stdout_append, stderr_file = parse_redirection(tokens)
+    command_tokens, stdout_file, stdout_append, stderr_file, stderr_append = parse_redirection(tokens)
     if not command_tokens:
         return
 
@@ -93,12 +110,12 @@ def run_command(line):
 
     if cmd_name == "echo":
         output_text = " ".join(args) + "\n"
-        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
     if cmd_name == "pwd":
         output_text = os.getcwd() + "\n"
-        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
     if cmd_name == "cd":
@@ -109,7 +126,8 @@ def run_command(line):
             err_text = f"cd: {target}: No such file or directory\n"
             if stderr_file:
                 ensure_parent_dir(stderr_file)
-                with open(stderr_file, "w") as f:
+                mode = "a" if stderr_append else "w"
+                with open(stderr_file, mode) as f:
                     f.write(err_text)
             else:
                 sys.stderr.write(err_text)
@@ -126,7 +144,7 @@ def run_command(line):
                 output_text = f"{name} is {path}\n"
             else:
                 output_text = f"{name}: not found\n"
-        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file)
+        write_builtin_output(output_text, stdout_file, stdout_append, stderr_file, stderr_append)
         return
 
     # --- Handle external commands ---
@@ -135,7 +153,8 @@ def run_command(line):
         err_text = f"{cmd_name}: command not found\n"
         if stderr_file:
             ensure_parent_dir(stderr_file)
-            with open(stderr_file, "w") as f:
+            mode = "a" if stderr_append else "w"
+            with open(stderr_file, mode) as f:
                 f.write(err_text)
         else:
             sys.stderr.write(err_text)
@@ -152,7 +171,8 @@ def run_command(line):
     # Prepare stderr target
     if stderr_file:
         ensure_parent_dir(stderr_file)
-        stderr_target = open(stderr_file, "w")
+        mode = "a" if stderr_append else "w"
+        stderr_target = open(stderr_file, mode)
     else:
         stderr_target = sys.stderr
 
