@@ -4,6 +4,11 @@ import subprocess
 import shlex
 
 
+# Tracks background jobs: list of dicts with keys: job_num, pid, process, command
+background_jobs = []
+next_job_num = 1
+
+
 def parse_redirection(tokens):
     """
     Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>, 2>>).
@@ -60,6 +65,17 @@ def parse_redirection(tokens):
     return command_tokens, stdout_file, stdout_append, stderr_file, stderr_append
 
 
+def parse_background(tokens):
+    """
+    Checks if the last token is '&'. If so, strips it and returns
+    (remaining_tokens, is_background=True). Otherwise returns
+    (tokens, is_background=False).
+    """
+    if tokens and tokens[-1] == "&":
+        return tokens[:-1], True
+    return tokens, False
+
+
 def ensure_parent_dir(filepath):
     parent = os.path.dirname(filepath)
     if parent:
@@ -67,13 +83,6 @@ def ensure_parent_dir(filepath):
 
 
 def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_append):
-    """
-    Builtins (echo, pwd) only ever produce stdout (no errors here),
-    so we only need to honor stdout_file. If stderr_file was given,
-    we still need to create that file (touch it) since builtins won't
-    write anything to it, per spec ("files are created if they don't exist").
-    For append mode on an empty write, we must NOT truncate existing content.
-    """
     if stderr_file:
         ensure_parent_dir(stderr_file)
         if stderr_append:
@@ -91,12 +100,17 @@ def write_builtin_output(text, stdout_file, stdout_append, stderr_file, stderr_a
         sys.stdout.write(text)
 
 
-# List of builtin command names (used by `type`)
 BUILTIN_NAMES = {"echo", "exit", "type", "pwd", "cd", "jobs"}
 
 
 def run_command(line):
+    global next_job_num
+
     tokens = shlex.split(line)
+    if not tokens:
+        return
+
+    tokens, is_background = parse_background(tokens)
     if not tokens:
         return
 
@@ -107,7 +121,7 @@ def run_command(line):
     cmd_name = command_tokens[0]
     args = command_tokens[1:]
 
-    # --- Handle builtins ---
+    # --- Handle builtins (builtins run in foreground regardless of & for now) ---
     if cmd_name == "exit":
         sys.exit(int(args[0]) if args else 0)
 
@@ -183,13 +197,42 @@ def run_command(line):
     else:
         stderr_target = sys.stderr
 
-    try:
-        subprocess.run([cmd_name] + args, stdout=stdout_target, stderr=stderr_target)
-    finally:
-        if stdout_file:
-            stdout_target.close()
-        if stderr_file:
-            stderr_target.close()
+    if is_background:
+        # Run in background: Popen without wait()/communicate().
+        process = subprocess.Popen(
+            [cmd_name] + args,
+            stdout=stdout_target,
+            stderr=stderr_target,
+        )
+
+        job_num = next_job_num
+        next_job_num += 1
+
+        background_jobs.append({
+            "job_num": job_num,
+            "pid": process.pid,
+            "process": process,
+            "command": " ".join([cmd_name] + args),
+        })
+
+        # Print job notification: [JOB_NUMBER] PID
+        sys.stdout.write(f"[{job_num}] {process.pid}\n")
+        sys.stdout.flush()
+
+        # Note: we intentionally do NOT close stdout_target/stderr_target
+        # here if they're file handles, since the background process is
+        # still writing to them. They'll be released when the process
+        # exits and Python garbage collects, or you can track and close
+        # them later when reaping the job (future stage).
+        return
+    else:
+        try:
+            subprocess.run([cmd_name] + args, stdout=stdout_target, stderr=stderr_target)
+        finally:
+            if stdout_file:
+                stdout_target.close()
+            if stderr_file:
+                stderr_target.close()
 
 
 def find_in_path(cmd_name):
