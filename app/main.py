@@ -60,13 +60,11 @@ while True:
     command = tokens[0]
     args = tokens[1:]
 
-    # exit
     if command == "exit":
         if args and args[0] == "0":
             sys.exit(0)
         continue
 
-    # echo
     elif command == "echo":
         output = " ".join(args)
 
@@ -76,7 +74,6 @@ while True:
         else:
             print(output)
 
-    # pwd
     elif command == "pwd":
         output = os.getcwd()
 
@@ -86,7 +83,6 @@ while True:
         else:
             print(output)
 
-    # cd
     elif command == "cd":
         target = args[0] if args else os.path.expanduser("~")
 
@@ -98,7 +94,6 @@ while True:
         except FileNotFoundError:
             print(f"cd: {target}: No such file or directory")
 
-    # type
     elif command == "type":
         if not args:
             continue
@@ -121,7 +116,6 @@ while True:
         else:
             print(output)
 
-    # external commands
     else:
         executable = find_executable(command)
 
