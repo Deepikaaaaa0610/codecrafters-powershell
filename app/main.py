@@ -3,7 +3,6 @@ import sys
 import shlex
 import subprocess
 
-
 BUILTINS = ["echo", "exit", "type", "pwd", "cd"]
 
 
@@ -34,9 +33,26 @@ while True:
         continue
 
     try:
-        tokens = shlex.split(line)
+        tokens = shlex.split(line, posix=True)
     except ValueError:
         continue
+
+    if not tokens:
+        continue
+
+    stdout_file = None
+
+    if ">" in tokens:
+        idx = tokens.index(">")
+        if idx + 1 < len(tokens):
+            stdout_file = tokens[idx + 1]
+            tokens = tokens[:idx]
+
+    elif "1>" in tokens:
+        idx = tokens.index("1>")
+        if idx + 1 < len(tokens):
+            stdout_file = tokens[idx + 1]
+            tokens = tokens[:idx]
 
     if not tokens:
         continue
@@ -52,11 +68,23 @@ while True:
 
     # echo
     elif command == "echo":
-        print(" ".join(args))
+        output = " ".join(args)
+
+        if stdout_file:
+            with open(stdout_file, "w") as f:
+                f.write(output + "\n")
+        else:
+            print(output)
 
     # pwd
     elif command == "pwd":
-        print(os.getcwd())
+        output = os.getcwd()
+
+        if stdout_file:
+            with open(stdout_file, "w") as f:
+                f.write(output + "\n")
+        else:
+            print(output)
 
     # cd
     elif command == "cd":
@@ -78,16 +106,22 @@ while True:
         target = args[0]
 
         if target in BUILTINS:
-            print(f"{target} is a shell builtin")
+            output = f"{target} is a shell builtin"
         else:
             executable = find_executable(target)
 
             if executable:
-                print(f"{target} is {executable}")
+                output = f"{target} is {executable}"
             else:
-                print(f"{target}: not found")
+                output = f"{target}: not found"
 
-    # external command
+        if stdout_file:
+            with open(stdout_file, "w") as f:
+                f.write(output + "\n")
+        else:
+            print(output)
+
+    # external commands
     else:
         executable = find_executable(command)
 
@@ -96,17 +130,19 @@ while True:
             continue
 
         try:
-            result = subprocess.run(
-                [executable] + args,
-                capture_output=True,
-                text=True,
-            )
-
-            if result.stdout:
-                print(result.stdout, end="")
-
-            if result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
+            if stdout_file:
+                with open(stdout_file, "w") as f:
+                    subprocess.run(
+                        [executable] + args,
+                        stdout=f,
+                        stderr=sys.stderr,
+                        text=True,
+                    )
+            else:
+                subprocess.run(
+                    [executable] + args,
+                    text=True,
+                )
 
         except Exception:
             print(f"{command}: command not found")
