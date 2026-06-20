@@ -8,10 +8,6 @@ background_jobs = []
 
 
 def parse_redirection(tokens):
-    """
-    Scans tokens for output redirection operators (>, 1>, >>, 1>>, 2>, 2>>).
-    Returns (command_tokens, stdout_file, stdout_append, stderr_file, stderr_append).
-    """
     command_tokens = []
     stdout_file = None
     stdout_append = False
@@ -70,6 +66,9 @@ def parse_background(tokens):
 def split_pipeline(tokens):
     """
     Splits a token list on '|' into a list of command-token-lists.
+    Works for any number of stages: 1, 2, 3, or more.
+    E.g. ['cat', 'f', '|', 'head', '-n', '3', '|', 'wc']
+      -> [['cat', 'f'], ['head', '-n', '3'], ['wc']]
     """
     segments = []
     current = []
@@ -205,14 +204,6 @@ def find_in_path(cmd_name):
 
 
 def execute_builtin_for_pipeline(cmd_name, args, stdout_file, stdout_append, stderr_file, stderr_append):
-    """
-    Executes a builtin command's logic, returning the text it would write
-    to stdout and to stderr (without doing the actual I/O). Used by the
-    in-process fork-based builtin runner in a pipeline so it can write
-    that text to the correct fds (pipe or file).
-
-    Returns (stdout_text, stderr_text, should_exit, exit_code).
-    """
     if cmd_name == "exit":
         return "", "", True, (int(args[0]) if args else 0)
 
@@ -244,23 +235,37 @@ def execute_builtin_for_pipeline(cmd_name, args, stdout_file, stdout_append, std
             else:
                 return f"{name}: not found\n", "", False, 0
 
-    # Shouldn't reach here for known builtins.
     return "", "", False, 0
+
+
+class _ForkedProcessHandle:
+    def __init__(self, pid):
+        self.pid = pid
+        self._returncode = None
+
+    def poll(self):
+        if self._returncode is not None:
+            return self._returncode
+        try:
+            wpid, status = os.waitpid(self.pid, os.WNOHANG)
+            if wpid == 0:
+                return None
+            self._returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+            return self._returncode
+        except ChildProcessError:
+            self._returncode = 0
+            return self._returncode
 
 
 def run_pipeline(segments, is_background):
     """
     Runs a pipeline of 2+ commands (external and/or builtin) connected via
-    pipes.
+    pipes. Handles ANY number of stages (2, 3, 4, ...) since the wiring
+    loop below only ever looks at "previous read fd" and "this segment's
+    own new pipe" -- it doesn't special-case stage count.
 
-    External commands use subprocess.Popen as before.
-    Builtin commands are run via os.fork(): the child process redirects its
-    stdin/stdout/stderr to the appropriate pipe fds (or inherits the
-    shell's, or opens a redirection file), executes the builtin logic
-    in-process, writes the output, then calls os._exit() -- this lets a
-    builtin participate in a pipeline exactly like an external command
-    would, without needing exec() (the builtin logic is pure Python, not
-    a separate executable).
+    For N segments, this creates N-1 pipes total, chaining each process's
+    stdout into the next process's stdin.
     """
     n = len(segments)
     parsed_segments = []
@@ -278,8 +283,8 @@ def run_pipeline(segments, is_background):
             sys.stderr.write(f"{cmd_name}: command not found\n")
             return
 
-    processes = []       # list of dicts: {"kind": "external"/"builtin", "popen": Popen or None, "pid": int}
-    prev_read_fd = None  # read-end fd of the previous pipe (int), or None
+    processes = []
+    prev_read_fd = None  # read-end fd of the previous stage's pipe, or None for the first stage
 
     for idx, (cmd_tokens, stdout_file, stdout_append, stderr_file, stderr_append) in enumerate(parsed_segments):
         cmd_name = cmd_tokens[0]
@@ -287,7 +292,7 @@ def run_pipeline(segments, is_background):
         is_last = (idx == n - 1)
         is_builtin = cmd_name in BUILTIN_NAMES
 
-        # Create a new pipe for this segment's stdout if it's not the last segment.
+        # New pipe for this stage's output, unless it's the last stage.
         if not is_last:
             pipe_read_fd, pipe_write_fd = os.pipe()
         else:
@@ -296,16 +301,13 @@ def run_pipeline(segments, is_background):
         if is_builtin:
             pid = os.fork()
             if pid == 0:
-                # --- Child process running the builtin ---
                 try:
-                    # Wire up stdin.
                     if prev_read_fd is not None:
                         os.dup2(prev_read_fd, sys.stdin.fileno())
                         os.close(prev_read_fd)
                     if pipe_read_fd is not None:
-                        os.close(pipe_read_fd)  # child doesn't read from its own output pipe
+                        os.close(pipe_read_fd)
 
-                    # Wire up stdout.
                     if not is_last:
                         os.dup2(pipe_write_fd, sys.stdout.fileno())
                         os.close(pipe_write_fd)
@@ -315,16 +317,13 @@ def run_pipeline(segments, is_background):
                         fd = os.open(stdout_file, mode_flags, 0o644)
                         os.dup2(fd, sys.stdout.fileno())
                         os.close(fd)
-                    # else: inherit shell's stdout (do nothing)
 
-                    # Wire up stderr.
                     if stderr_file:
                         ensure_parent_dir(stderr_file)
                         mode_flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if stderr_append else os.O_TRUNC)
                         fd = os.open(stderr_file, mode_flags, 0o644)
                         os.dup2(fd, sys.stderr.fileno())
                         os.close(fd)
-                    # else: inherit shell's stderr (do nothing)
 
                     stdout_text, stderr_text, should_exit, exit_code = execute_builtin_for_pipeline(
                         cmd_name, args, stdout_file, stdout_append, stderr_file, stderr_append
@@ -339,10 +338,8 @@ def run_pipeline(segments, is_background):
                 except Exception:
                     os._exit(1)
             else:
-                # --- Parent: just record the child pid ---
                 processes.append({"kind": "builtin", "popen": None, "pid": pid})
         else:
-            # --- External command: use Popen as before ---
             stdin_target = prev_read_fd if prev_read_fd is not None else None
 
             opened_stdout_file = None
@@ -383,7 +380,9 @@ def run_pipeline(segments, is_background):
 
             processes.append({"kind": "external", "popen": process, "pid": process.pid})
 
-        # Common cleanup: close fds the parent no longer needs.
+        # Common cleanup: the parent shell process no longer needs these fds
+        # once they've been handed off (via dup2 in a fork, or via Popen's
+        # own fd duplication) to the relevant child.
         if prev_read_fd is not None:
             try:
                 os.close(prev_read_fd)
@@ -399,8 +398,6 @@ def run_pipeline(segments, is_background):
         last_proc_info = processes[-1]
         command_str = " | ".join(" ".join(seg) for seg in segments)
 
-        # For job tracking we need a Popen-like object with .poll()/.pid.
-        # If the last segment was a builtin (fork), wrap it minimally.
         if last_proc_info["kind"] == "external":
             tracked_process = last_proc_info["popen"]
         else:
@@ -417,37 +414,16 @@ def run_pipeline(segments, is_background):
         sys.stdout.flush()
         return
     else:
+        # Wait for ALL stages to finish, not just the last one -- this
+        # matters for any number of stages, ensuring no zombies remain.
         for proc_info in processes:
             if proc_info["kind"] == "external":
                 proc_info["popen"].wait()
             else:
-                os.waitpid(proc_info["pid"], 0)
-
-
-class _ForkedProcessHandle:
-    """
-    Minimal Popen-like wrapper around a forked child PID, so background
-    job tracking (which calls .poll() and reads .pid) works uniformly
-    whether the last pipeline segment was external (real Popen) or a
-    builtin (raw os.fork() child).
-    """
-    def __init__(self, pid):
-        self.pid = pid
-        self._returncode = None
-
-    def poll(self):
-        if self._returncode is not None:
-            return self._returncode
-        try:
-            wpid, status = os.waitpid(self.pid, os.WNOHANG)
-            if wpid == 0:
-                return None  # still running
-            self._returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
-            return self._returncode
-        except ChildProcessError:
-            # Already reaped elsewhere; treat as finished.
-            self._returncode = 0
-            return self._returncode
+                try:
+                    os.waitpid(proc_info["pid"], 0)
+                except ChildProcessError:
+                    pass
 
 
 def run_command(line):
